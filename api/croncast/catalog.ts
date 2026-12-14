@@ -1,6 +1,61 @@
+import { timingSafeEqual } from "node:crypto";
+
 // Vercel Serverless Function: GET /api/croncast/catalog
 // Exchanges GDRIVE_REFRESH_TOKEN for a short-lived drive.file access token
 // and returns catalog.json from Google Drive so the PWA can download MP3s directly.
+
+const MAX_FAILED_ATTEMPTS = 5;
+const LOCKOUT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const FAILED_ATTEMPT_DELAY_MS = 600;
+
+interface FailureRecord {
+  count: number;
+  resetAt: number;
+}
+
+const failedByIp = new Map<string, FailureRecord>();
+
+function getClientIp(headers: Record<string, string | string[] | undefined>): string {
+  const fwd = headers["x-forwarded-for"] ?? headers["x-real-ip"];
+  const raw = Array.isArray(fwd) ? fwd[0] : fwd;
+  if (!raw) return "unknown";
+  return raw.split(",")[0].trim() || "unknown";
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function checkLockout(ip: string, now: number): number {
+  const rec = failedByIp.get(ip);
+  if (!rec) return 0;
+  if (now >= rec.resetAt) {
+    failedByIp.delete(ip);
+    return 0;
+  }
+  if (rec.count >= MAX_FAILED_ATTEMPTS) {
+    return Math.ceil((rec.resetAt - now) / 1000);
+  }
+  return 0;
+}
+
+function recordFailure(ip: string, now: number): void {
+  if (failedByIp.size > 1000) {
+    for (const [k, v] of failedByIp) {
+      if (now >= v.resetAt) failedByIp.delete(k);
+    }
+  }
+  const rec = failedByIp.get(ip);
+  if (!rec || now >= rec.resetAt) {
+    failedByIp.set(ip, { count: 1, resetAt: now + LOCKOUT_WINDOW_MS });
+  } else {
+    rec.count += 1;
+    rec.resetAt = now + LOCKOUT_WINDOW_MS;
+  }
+}
 
 interface Req {
   method?: string;
@@ -90,14 +145,31 @@ export default async function handler(req: Req, res: Res) {
   }
 
   const requiredKey = process.env.SYNC_KEY?.trim();
-  if (requiredKey) {
-    const provided = Array.isArray(req.headers["x-sync-key"])
-      ? req.headers["x-sync-key"][0]
-      : req.headers["x-sync-key"];
-    if (provided !== requiredKey) {
-      return res.status(401).json({ error: "Invalid or missing sync key" });
-    }
+  if (!requiredKey) {
+    return res
+      .status(503)
+      .json({ error: "SYNC_KEY is not configured on the server." });
   }
+
+  const clientIp = getClientIp(req.headers);
+  const now = Date.now();
+  const retryAfterSec = checkLockout(clientIp, now);
+  if (retryAfterSec > 0) {
+    res.setHeader("Retry-After", String(retryAfterSec));
+    return res.status(429).json({
+      error: `Too many failed attempts. Try again in ${Math.ceil(retryAfterSec / 60)} minutes.`,
+    });
+  }
+
+  const provided = Array.isArray(req.headers["x-sync-key"])
+    ? req.headers["x-sync-key"][0]
+    : req.headers["x-sync-key"];
+  if (!provided || !safeEqual(provided, requiredKey)) {
+    recordFailure(clientIp, now);
+    await new Promise((r) => setTimeout(r, FAILED_ATTEMPT_DELAY_MS));
+    return res.status(401).json({ error: "Invalid or missing sync key" });
+  }
+  failedByIp.delete(clientIp);
 
   try {
     const accessToken = await getAccessToken();
