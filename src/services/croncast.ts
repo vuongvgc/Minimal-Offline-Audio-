@@ -1,0 +1,138 @@
+import { db } from "./db";
+import type { Track } from "../types";
+
+export interface CronCastEpisode {
+  id: string;
+  date: string;
+  day_vn?: string;
+  episode_num: number;
+  title: string;
+  raw_title?: string;
+  summary_bullets?: string[];
+  duration_seconds?: number;
+  file_size_mb?: number;
+  mp3_file_id: string;
+  mp3_filename: string;
+}
+
+interface CatalogApiResponse {
+  access_token: string;
+  catalog: {
+    updated_at?: string;
+    episodes: CronCastEpisode[];
+  };
+}
+
+const SYNC_KEY_STORAGE = "croncast_sync_key";
+
+export function getSavedSyncKey(): string {
+  return localStorage.getItem(SYNC_KEY_STORAGE) ?? "";
+}
+
+export function saveSyncKey(key: string): void {
+  if (key.trim()) {
+    localStorage.setItem(SYNC_KEY_STORAGE, key.trim());
+  } else {
+    localStorage.removeItem(SYNC_KEY_STORAGE);
+  }
+}
+
+export class SyncAuthError extends Error {
+  constructor() {
+    super("Sync key required");
+    this.name = "SyncAuthError";
+  }
+}
+
+export async function syncCronCast(
+  onProgress: (status: string) => void,
+  maxRecentEpisodes = 9,
+): Promise<{ imported: number; skipped: number; totalRemote: number }> {
+  onProgress("Checking Drive…");
+
+  const headers: Record<string, string> = {};
+  const syncKey = getSavedSyncKey();
+  if (syncKey) {
+    headers["x-sync-key"] = syncKey;
+  }
+
+  const resp = await fetch("/api/croncast/catalog", { headers });
+  if (resp.status === 401) {
+    throw new SyncAuthError();
+  }
+  if (!resp.ok) {
+    const body = await resp.text();
+    throw new Error(`Sync failed (${resp.status}): ${body.slice(0, 180)}`);
+  }
+
+  const data = (await resp.json()) as CatalogApiResponse;
+  const remoteEpisodes = (data.catalog?.episodes ?? []).slice(0, maxRecentEpisodes);
+  if (!remoteEpisodes.length) {
+    return { imported: 0, skipped: 0, totalRemote: 0 };
+  }
+
+  const pending: CronCastEpisode[] = [];
+  let skipped = 0;
+
+  for (const ep of remoteEpisodes) {
+    const fp = `croncast:${ep.id}`;
+    const existing = await db.tracks.where("fingerprint").equals(fp).first();
+    if (existing && (await db.files.get(existing.id))) {
+      skipped++;
+      continue;
+    }
+    pending.push(ep);
+  }
+
+  if (!pending.length) {
+    return { imported: 0, skipped, totalRemote: remoteEpisodes.length };
+  }
+
+  // Download oldest-of-pending first so newest episodes end up at the top of Added sort
+  const toDownload = [...pending].reverse();
+  let imported = 0;
+
+  for (let i = 0; i < toDownload.length; i++) {
+    const ep = toDownload[i];
+    onProgress(`Downloading ${i + 1}/${toDownload.length}…`);
+
+    const dlResp = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(ep.mp3_file_id)}?alt=media`,
+      {
+        headers: {
+          Authorization: `Bearer ${data.access_token}`,
+        },
+      },
+    );
+    if (!dlResp.ok) {
+      throw new Error(`Failed to download ${ep.mp3_filename} (${dlResp.status})`);
+    }
+
+    const blob = await dlResp.blob();
+    const audioBlob = blob.slice(0, blob.size, "audio/mpeg");
+    const fp = `croncast:${ep.id}`;
+    const existing = await db.tracks.where("fingerprint").equals(fp).first();
+
+    const track: Track = existing ?? {
+      id: crypto.randomUUID(),
+      title: ep.title || ep.mp3_filename.replace(/\.mp3$/i, ""),
+      filename: ep.mp3_filename,
+      mime: "audio/mpeg",
+      size: audioBlob.size,
+      fingerprint: fp,
+      addedAt: Date.now() + i,
+      duration: ep.duration_seconds ?? 0,
+      position: 0,
+      completed: false,
+      lastPlayed: 0,
+    };
+
+    await db.transaction("rw", db.tracks, db.files, async () => {
+      await db.tracks.put(track);
+      await db.files.put({ id: track.id, blob: audioBlob });
+    });
+    imported++;
+  }
+
+  return { imported, skipped, totalRemote: remoteEpisodes.length };
+}

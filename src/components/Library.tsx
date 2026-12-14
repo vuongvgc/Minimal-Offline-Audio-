@@ -2,6 +2,11 @@ import { useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, createPlaylist, deleteTracks } from "../services/db";
 import { importAudio } from "../services/import";
+import {
+  SyncAuthError,
+  saveSyncKey,
+  syncCronCast,
+} from "../services/croncast";
 import { player } from "../services/player";
 import { bytes, time, percent, move, message } from "../utils";
 import type { Track, Playlist } from "../types";
@@ -26,6 +31,7 @@ export function Library({ notify }: { notify: (text: string) => void }) {
   const [sort, setSort] = useState("added");
   const [filter, setFilter] = useState<Filter>("all");
   const [importing, setImporting] = useState("");
+  const [syncing, setSyncing] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [selecting, setSelecting] = useState(false);
   const [menu, setMenu] = useState<Track | null>(null);
@@ -116,6 +122,35 @@ export function Library({ notify }: { notify: (text: string) => void }) {
       if (input.current) input.current.value = "";
     }
   }
+  async function handleSyncCronCast() {
+    setSyncing("Checking…");
+    try {
+      const res = await syncCronCast((status) => setSyncing(status));
+      if (res.imported > 0) {
+        notify(
+          `Synced ${res.imported} new Cron-Cast ${res.imported === 1 ? "episode" : "episodes"}${res.skipped ? ` · ${res.skipped} already on device` : ""}`,
+        );
+      } else if (res.totalRemote === 0) {
+        notify("No Cron-Cast episodes found on Drive yet.");
+      } else {
+        notify(`All ${res.skipped} recent Cron-Cast episodes are already on this device.`);
+      }
+    } catch (e) {
+      if (e instanceof SyncAuthError) {
+        const entered = prompt("Enter Cron-Cast Sync Key (SYNC_KEY):");
+        if (entered) {
+          saveSyncKey(entered);
+          setSyncing("");
+          await handleSyncCronCast();
+          return;
+        }
+      } else {
+        notify(message(e));
+      }
+    } finally {
+      setSyncing("");
+    }
+  }
   const play = (ids: string[], first?: string) =>
     void player.playList(ids, first).catch((e) => notify(message(e)));
   const updatePlaylist = (p: Playlist, ids: string[]) =>
@@ -137,14 +172,24 @@ export function Library({ notify }: { notify: (text: string) => void }) {
               : "Good things are worth listening to."}
           </p>
         </div>
-        <button
-          className="primary import-button"
-          onClick={() => input.current?.click()}
-          disabled={!!importing}
-        >
-          <Icon name="plus" size={20} />
-          {importing ? `Importing ${importing}` : "Import audio"}
-        </button>
+        <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+          <button
+            className="import-button"
+            onClick={() => void handleSyncCronCast()}
+            disabled={!!importing || !!syncing}
+          >
+            <Icon name="download" size={19} />
+            {syncing || "Sync Cron-Cast"}
+          </button>
+          <button
+            className="primary import-button"
+            onClick={() => input.current?.click()}
+            disabled={!!importing || !!syncing}
+          >
+            <Icon name="plus" size={20} />
+            {importing ? `Importing ${importing}` : "Import audio"}
+          </button>
+        </div>
       </div>
       <input
         ref={input}
