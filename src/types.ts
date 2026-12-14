@@ -10,6 +10,7 @@ export interface Track {
   position: number;
   completed: boolean;
   lastPlayed: number;
+  summary?: string[];
 }
 export interface AudioFile {
   id: string;

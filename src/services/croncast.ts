@@ -203,6 +203,10 @@ export async function syncCronCast(
     const fp = `croncast:${ep.id}`;
     const existing = await db.tracks.where("fingerprint").equals(fp).first();
     if (existing && (await db.files.get(existing.id))) {
+      const bullets = ep.summary_bullets?.filter((b) => b.trim()) ?? [];
+      if (bullets.length && (!existing.summary || !existing.summary.length)) {
+        await db.tracks.update(existing.id, { summary: bullets });
+      }
       skipped++;
       continue;
     }
@@ -245,11 +249,13 @@ export async function syncCronCast(
     const fp = `croncast:${ep.id}`;
     const existing = await db.tracks.where("fingerprint").equals(fp).first();
 
+    const bullets = ep.summary_bullets?.filter((b) => b.trim()) ?? [];
     const track: Track = existing
       ? {
           ...existing,
           size: audioBlob.size,
           duration: ep.duration_seconds || existing.duration,
+          summary: bullets.length ? bullets : existing.summary,
         }
       : {
           id: crypto.randomUUID(),
@@ -263,6 +269,7 @@ export async function syncCronCast(
           position: 0,
           completed: false,
           lastPlayed: 0,
+          ...(bullets.length ? { summary: bullets } : {}),
         };
 
     await db.transaction("rw", db.tracks, db.files, async () => {

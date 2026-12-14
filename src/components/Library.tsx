@@ -639,6 +639,27 @@ export function Library({ notify }: { notify: (text: string) => void }) {
                 : "Duration available after loading"}
             </span>
           </div>
+          {menu.summary && menu.summary.length > 0 && (
+            <div
+              style={{
+                margin: "0 0 0.85rem",
+                padding: "0.75rem 0.9rem",
+                borderRadius: "12px",
+                background: "var(--surface-2, rgba(128,128,128,0.08))",
+                fontSize: "0.86rem",
+                lineHeight: 1.5,
+              }}
+            >
+              <strong style={{ display: "block", marginBottom: "0.35rem", fontSize: "0.8rem", opacity: 0.75 }}>
+                Tóm tắt nội dung
+              </strong>
+              <ul style={{ margin: 0, paddingLeft: "1.1rem", display: "grid", gap: "0.3rem" }}>
+                {menu.summary.map((bullet, idx) => (
+                  <li key={idx}>{bullet}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           <div className="menu-actions">
             <button
               onClick={() => {
