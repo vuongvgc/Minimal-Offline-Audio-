@@ -1,5 +1,5 @@
 import { db } from "./db";
-import type { Track } from "../types";
+import type { Playlist, Track } from "../types";
 
 export interface CronCastEpisode {
   id: string;
@@ -81,6 +81,67 @@ export class SyncAuthError extends Error {
   }
 }
 
+async function ensureDailyPlaylists(episodes: CronCastEpisode[]): Promise<void> {
+  const byDate = new Map<string, { dayVn: string; eps: CronCastEpisode[] }>();
+  for (const ep of episodes) {
+    const date = (ep.date || "").trim();
+    if (!date) continue;
+    const entry = byDate.get(date) ?? { dayVn: ep.day_vn?.trim() || "", eps: [] };
+    if (!entry.dayVn && ep.day_vn?.trim()) entry.dayVn = ep.day_vn.trim();
+    entry.eps.push(ep);
+    byDate.set(date, entry);
+  }
+
+  if (!byDate.size) return;
+
+  const existingPlaylists = await db.playlists.toArray();
+  const sortedDates = [...byDate.keys()].sort(); // oldest -> newest
+
+  for (let idx = 0; idx < sortedDates.length; idx++) {
+    const date = sortedDates[idx];
+    const { dayVn, eps } = byDate.get(date)!;
+    // Order Tập 1 -> Tập 2 -> Tập 3 inside the day's playlist
+    const orderedEps = [...eps].sort(
+      (a, b) => (a.episode_num || 0) - (b.episode_num || 0),
+    );
+
+    const trackIds: string[] = [];
+    for (const ep of orderedEps) {
+      const track = await db.tracks
+        .where("fingerprint")
+        .equals(`croncast:${ep.id}`)
+        .first();
+      if (track && !trackIds.includes(track.id)) {
+        trackIds.push(track.id);
+      }
+    }
+    if (!trackIds.length) continue;
+
+    const prefix = `Cron-Cast ${date}`;
+    const playlistName = dayVn ? `${prefix} (${dayVn})` : prefix;
+    const existing = existingPlaylists.find((p) => p.name.startsWith(prefix));
+
+    if (existing) {
+      const merged = [...existing.trackIds];
+      for (const tid of trackIds) {
+        if (!merged.includes(tid)) merged.push(tid);
+      }
+      if (merged.length !== existing.trackIds.length) {
+        await db.playlists.update(existing.id, { trackIds: merged });
+      }
+    } else {
+      const playlist: Playlist = {
+        id: crypto.randomUUID(),
+        name: playlistName,
+        trackIds,
+        createdAt: Date.now() + idx,
+      };
+      await db.playlists.add(playlist);
+      existingPlaylists.push(playlist);
+    }
+  }
+}
+
 export async function syncCronCast(
   onProgress: (status: string) => void,
   maxRecentEpisodes = 9,
@@ -149,6 +210,7 @@ export async function syncCronCast(
   }
 
   if (!pending.length) {
+    await ensureDailyPlaylists(remoteEpisodes);
     return {
       imported: 0,
       skipped,
@@ -209,6 +271,8 @@ export async function syncCronCast(
     });
     imported++;
   }
+
+  await ensureDailyPlaylists(remoteEpisodes);
 
   return {
     imported,
