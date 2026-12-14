@@ -65,6 +65,13 @@ export async function syncCronCast(
     throw new Error(`Sync failed (${resp.status}): ${body.slice(0, 180)}`);
   }
 
+  const contentType = resp.headers.get("content-type") ?? "";
+  if (!contentType.includes("application/json")) {
+    throw new Error(
+      "Cron-Cast API unavailable on this host. Open the Vercel deployment URL to sync.",
+    );
+  }
+
   const data = (await resp.json()) as CatalogApiResponse;
   const remoteEpisodes = (data.catalog?.episodes ?? []).slice(0, maxRecentEpisodes);
   if (!remoteEpisodes.length) {
@@ -113,19 +120,25 @@ export async function syncCronCast(
     const fp = `croncast:${ep.id}`;
     const existing = await db.tracks.where("fingerprint").equals(fp).first();
 
-    const track: Track = existing ?? {
-      id: crypto.randomUUID(),
-      title: ep.title || ep.mp3_filename.replace(/\.mp3$/i, ""),
-      filename: ep.mp3_filename,
-      mime: "audio/mpeg",
-      size: audioBlob.size,
-      fingerprint: fp,
-      addedAt: Date.now() + i,
-      duration: ep.duration_seconds ?? 0,
-      position: 0,
-      completed: false,
-      lastPlayed: 0,
-    };
+    const track: Track = existing
+      ? {
+          ...existing,
+          size: audioBlob.size,
+          duration: ep.duration_seconds || existing.duration,
+        }
+      : {
+          id: crypto.randomUUID(),
+          title: ep.title || ep.mp3_filename.replace(/\.mp3$/i, ""),
+          filename: ep.mp3_filename,
+          mime: "audio/mpeg",
+          size: audioBlob.size,
+          fingerprint: fp,
+          addedAt: Date.now() + i,
+          duration: ep.duration_seconds ?? 0,
+          position: 0,
+          completed: false,
+          lastPlayed: 0,
+        };
 
     await db.transaction("rw", db.tracks, db.files, async () => {
       await db.tracks.put(track);
