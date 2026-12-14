@@ -24,6 +24,43 @@ interface CatalogApiResponse {
 }
 
 const SYNC_KEY_STORAGE = "croncast_sync_key";
+const SYNC_QUOTA_STORAGE = "croncast_sync_quota";
+export const MAX_DAILY_SYNCS = 5;
+
+function localDateKey(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function getDailySyncUsage(): { used: number; limit: number; remaining: number } {
+  const today = localDateKey();
+  try {
+    const raw = localStorage.getItem(SYNC_QUOTA_STORAGE);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { date?: string; count?: number };
+      if (parsed.date === today && typeof parsed.count === "number") {
+        const used = Math.max(0, parsed.count);
+        return { used, limit: MAX_DAILY_SYNCS, remaining: Math.max(0, MAX_DAILY_SYNCS - used) };
+      }
+    }
+  } catch {
+    // ignore malformed localStorage
+  }
+  return { used: 0, limit: MAX_DAILY_SYNCS, remaining: MAX_DAILY_SYNCS };
+}
+
+function recordDailySync(): { used: number; limit: number; remaining: number } {
+  const current = getDailySyncUsage();
+  const used = current.used + 1;
+  localStorage.setItem(
+    SYNC_QUOTA_STORAGE,
+    JSON.stringify({ date: localDateKey(), count: used }),
+  );
+  return { used, limit: MAX_DAILY_SYNCS, remaining: Math.max(0, MAX_DAILY_SYNCS - used) };
+}
 
 export function getSavedSyncKey(): string {
   return localStorage.getItem(SYNC_KEY_STORAGE) ?? "";
@@ -47,7 +84,20 @@ export class SyncAuthError extends Error {
 export async function syncCronCast(
   onProgress: (status: string) => void,
   maxRecentEpisodes = 9,
-): Promise<{ imported: number; skipped: number; totalRemote: number }> {
+): Promise<{
+  imported: number;
+  skipped: number;
+  totalRemote: number;
+  syncsUsed: number;
+  syncsLimit: number;
+}> {
+  const quota = getDailySyncUsage();
+  if (quota.remaining <= 0) {
+    throw new Error(
+      `Daily sync limit reached (${quota.used}/${quota.limit}). Try again tomorrow.`,
+    );
+  }
+
   onProgress("Checking Drive…");
 
   const headers: Record<string, string> = {};
@@ -73,9 +123,16 @@ export async function syncCronCast(
   }
 
   const data = (await resp.json()) as CatalogApiResponse;
+  const updatedQuota = recordDailySync();
   const remoteEpisodes = (data.catalog?.episodes ?? []).slice(0, maxRecentEpisodes);
   if (!remoteEpisodes.length) {
-    return { imported: 0, skipped: 0, totalRemote: 0 };
+    return {
+      imported: 0,
+      skipped: 0,
+      totalRemote: 0,
+      syncsUsed: updatedQuota.used,
+      syncsLimit: updatedQuota.limit,
+    };
   }
 
   const pending: CronCastEpisode[] = [];
@@ -92,7 +149,13 @@ export async function syncCronCast(
   }
 
   if (!pending.length) {
-    return { imported: 0, skipped, totalRemote: remoteEpisodes.length };
+    return {
+      imported: 0,
+      skipped,
+      totalRemote: remoteEpisodes.length,
+      syncsUsed: updatedQuota.used,
+      syncsLimit: updatedQuota.limit,
+    };
   }
 
   // Download oldest-of-pending first so newest episodes end up at the top of Added sort
@@ -147,5 +210,11 @@ export async function syncCronCast(
     imported++;
   }
 
-  return { imported, skipped, totalRemote: remoteEpisodes.length };
+  return {
+    imported,
+    skipped,
+    totalRemote: remoteEpisodes.length,
+    syncsUsed: updatedQuota.used,
+    syncsLimit: updatedQuota.limit,
+  };
 }

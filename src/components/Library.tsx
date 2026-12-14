@@ -4,6 +4,7 @@ import { db, createPlaylist, deleteTracks } from "../services/db";
 import { importAudio } from "../services/import";
 import {
   SyncAuthError,
+  getDailySyncUsage,
   saveSyncKey,
   syncCronCast,
 } from "../services/croncast";
@@ -126,14 +127,17 @@ export function Library({ notify }: { notify: (text: string) => void }) {
     setSyncing("Checking…");
     try {
       const res = await syncCronCast((status) => setSyncing(status));
+      const quotaSuffix = ` (${res.syncsUsed}/${res.syncsLimit} today)`;
       if (res.imported > 0) {
         notify(
-          `Synced ${res.imported} new Cron-Cast ${res.imported === 1 ? "episode" : "episodes"}${res.skipped ? ` · ${res.skipped} already on device` : ""}`,
+          `Synced ${res.imported} new Cron-Cast ${res.imported === 1 ? "episode" : "episodes"}${res.skipped ? ` · ${res.skipped} already on device` : ""}${quotaSuffix}`,
         );
       } else if (res.totalRemote === 0) {
-        notify("No Cron-Cast episodes found on Drive yet.");
+        notify(`No Cron-Cast episodes found on Drive yet.${quotaSuffix}`);
       } else {
-        notify(`All ${res.skipped} recent Cron-Cast episodes are already on this device.`);
+        notify(
+          `All ${res.skipped} recent Cron-Cast episodes are already on this device.${quotaSuffix}`,
+        );
       }
     } catch (e) {
       if (e instanceof SyncAuthError) {
@@ -176,10 +180,14 @@ export function Library({ notify }: { notify: (text: string) => void }) {
           <button
             className="import-button"
             onClick={() => void handleSyncCronCast()}
-            disabled={!!importing || !!syncing}
+            disabled={!!importing || !!syncing || getDailySyncUsage().remaining <= 0}
+            title={`Daily syncs remaining: ${getDailySyncUsage().remaining}/${getDailySyncUsage().limit}`}
           >
             <Icon name="download" size={19} />
-            {syncing || "Sync Cron-Cast"}
+            {syncing ||
+              (getDailySyncUsage().remaining <= 0
+                ? "Synced 5/5 today"
+                : "Sync Cron-Cast")}
           </button>
           <button
             className="primary import-button"
